@@ -8,10 +8,14 @@ to protect confidential customer/agent data.
 from __future__ import annotations
 
 import io
+import logging
+import os
+import sqlite3
+import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -41,13 +45,67 @@ CONFIG_DIR = DEFAULT_CONFIG_DIR
 
 app = Flask(__name__, template_folder=str(BASE_DIR / "templates"), static_folder=str(BASE_DIR / "static"))
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB max upload
+app.logger.setLevel(logging.INFO)
 
 # In-memory session stores keyed by UUID (bounded & cleaned by TTL)
 UPLOAD_STORE: dict[str, dict[str, Any]] = {}
 JOB_STORE: dict[str, dict[str, Any]] = {}
 STORE_TTL_SECONDS = 4 * 3600
 MAX_STORED_ITEMS = 20
-REGISTRY = MasterRegistry()
+
+
+class _PreviewRegistry:
+    def __init__(self, error: str) -> None:
+        self.error = error
+
+    def get_groups(self) -> list[dict[str, Any]]:
+        return []
+
+    def get_master_items(self) -> list[tuple[str, str]]:
+        return []
+
+    def status(self) -> dict[str, int]:
+        return {"groups": 0, "master": 0, "auto_created": 0}
+
+    def _raise_unavailable(self) -> None:
+        raise RuntimeError(self.error)
+
+    def merge_master(self, items: Iterable[str | tuple[str, str]]) -> None:
+        self._raise_unavailable()
+
+    def save_run(self, group_updates: Iterable[tuple[str, str, str]]) -> None:
+        self._raise_unavailable()
+
+    def rename_group(self, old_name: str, new_name: str) -> None:
+        self._raise_unavailable()
+
+    def merge_groups(self, source_name: str, survivor_name: str) -> None:
+        self._raise_unavailable()
+
+    def remove_group(self, group_name: str) -> None:
+        self._raise_unavailable()
+
+
+def _initialize_registry(registry_dir: Path) -> tuple[MasterRegistry | _PreviewRegistry, str | None]:
+    registry_path = registry_dir / "master_registry.sqlite3"
+    app.logger.info("Registry database path: %s", os.path.abspath(registry_path))
+    try:
+        os.makedirs(registry_dir, exist_ok=True)
+        backups_dir = registry_dir / "backups"
+        os.makedirs(backups_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=registry_dir, prefix=".registry-write-test-"):
+            pass
+        with tempfile.NamedTemporaryFile(dir=backups_dir, prefix=".registry-write-test-"):
+            pass
+        return MasterRegistry(registry_path), None
+    except (OSError, sqlite3.Error) as exc:
+        error = f"Registry folder is not writable: {os.path.abspath(registry_dir)}"
+        app.logger.error("%s (%s)", error, exc)
+        return _PreviewRegistry(error), error
+
+
+REGISTRY_DIR = Path(os.environ.get("REGISTRY_DIR", "./data")).expanduser()
+REGISTRY, REGISTRY_ERROR = _initialize_registry(REGISTRY_DIR)
 
 
 def _cleanup_stores() -> None:
@@ -274,7 +332,7 @@ def _relevant_registry_groups(
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", registry_error=REGISTRY_ERROR)
 
 
 @app.route("/api/config", methods=["GET"])
@@ -511,7 +569,7 @@ def run_extraction():
             return jsonify({"error": f"Master list error: {exc}"}), 400
 
     save_new_groups = bool(data.get("save_new_groups", True))
-    preview_only = bool(data.get("preview_only", False))
+    preview_only = bool(data.get("preview_only", False)) or REGISTRY_ERROR is not None
     if master_names and not preview_only:
         try:
             REGISTRY.merge_master(master_names)
@@ -672,10 +730,11 @@ def edit_cell():
         if matching_group is not None:
             canonical_source = str(matching_group["source"])
         if target_agent:
-            try:
-                REGISTRY.save_run([(canonical_parent, SOURCE_AUTO_CREATED, target_agent)])
-            except Exception as exc:
-                return jsonify({"error": f"Could not save the edited group to the registry: {exc}"}), 500
+            if REGISTRY_ERROR is None:
+                try:
+                    REGISTRY.save_run([(canonical_parent, SOURCE_AUTO_CREATED, target_agent)])
+                except Exception as exc:
+                    return jsonify({"error": f"Could not save the edited group to the registry: {exc}"}), 500
             new_groups = job.setdefault("new_groups", [])
             group_entry = next(
                 (group for group in new_groups if group["group_name"] == canonical_parent),
@@ -790,7 +849,7 @@ def accept_needs_review():
             if member_name:
                 updates.append((canonical_parent, source, member_name))
 
-        if updates:
+        if updates and REGISTRY_ERROR is None:
             try:
                 REGISTRY.save_run(updates)
             except Exception as exc:

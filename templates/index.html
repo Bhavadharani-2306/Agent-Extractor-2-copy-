@@ -20,6 +20,12 @@
   </header>
 
   <main class="container">
+    {% if registry_error %}
+    <div class="error-banner" role="alert">
+      {{ registry_error }} Matching is running in preview mode; registry changes will not be saved.
+    </div>
+    {% endif %}
+
     <div id="errorBanner" class="error-banner hidden" role="alert">
       <span id="errorMessage"></span>
       <button type="button" id="closeErrorBtn" aria-label="Dismiss error">&times;</button>
@@ -146,7 +152,7 @@
           Save new groups to registry
         </label>
         <label class="checkbox-label">
-          <input type="checkbox" id="previewOnlyCheckbox" />
+          <input type="checkbox" id="previewOnlyCheckbox" {% if registry_error %}checked disabled{% endif %} />
           Preview only (do not save)
         </label>
         <span id="extractSpinner" class="spinner hidden">Processing...</span>
